@@ -1,10 +1,7 @@
 -- ============================================================
 --  devkit_blackmarkets  |  server.lua
---  Core server-side logic: market delivery, purchasing,
---  order management, and pickup handling.
 -- ============================================================
 
--- Framework initialisation (globals used by sv_edits.lua too)
 ESX    = nil
 QBCore = nil
 
@@ -14,15 +11,14 @@ elseif GetResourceState(Config.QBCoreGetCoreObject) == "started" then
     QBCore = exports[Config.QBCoreGetCoreObject]:GetCoreObject()
 end
 
--- Active orders indexed by server-side player source
--- Structure: activeOrders[src] = { items = {}, pickupData = {}, readyAt = number }
+-- Active pickup orders indexed by source
 local activeOrders = {}
 
 -- ============================================================
---  Send market data (positions + blips only) to requesting client
+--  Send market positions + blips to client
 -- ============================================================
 RegisterNetEvent("devkit_blackmarkets:requestMarkets", function()
-    local src          = source
+    local src           = source
     local clientMarkets = {}
 
     for key, market in pairs(Config.Markets) do
@@ -34,20 +30,20 @@ RegisterNetEvent("devkit_blackmarkets:requestMarkets", function()
     end
 
     TriggerClientEvent("devkit_blackmarkets:sendMarkets", src, clientMarkets)
-    Log("MARKETS", ("Sent %d markets to player"):format(#clientMarkets), src)
+    Log("MARKETS", ("Sent %d markets"):format(#clientMarkets), src)
 end)
 
 -- ============================================================
---  Return shop items + accepted currencies to the requesting client
+--  Return shop items + accepted currencies to client
 -- ============================================================
 lib.callback.register("devkit_blackmarkets:shopItems", function(src, marketName)
     local market = Config.Markets[marketName]
     if not market then
-        Log("SHOP", ("Unknown market requested: %s"):format(tostring(marketName)), src)
+        Log("SHOP", ("Unknown market: %s"):format(tostring(marketName)), src)
         return nil
     end
 
-    Log("SHOP", ("Opened shop: %s"):format(marketName), src)
+    Log("SHOP", ("Opened: %s"):format(marketName), src)
     return {
         items      = market.Items,
         currencies = market.Currencies,
@@ -55,7 +51,7 @@ lib.callback.register("devkit_blackmarkets:shopItems", function(src, marketName)
 end)
 
 -- ============================================================
---  Process a cart purchase
+--  Process cart purchase
 -- ============================================================
 RegisterNetEvent("devkit_blackmarkets:buyCart", function(data)
     local src        = source
@@ -71,13 +67,13 @@ RegisterNetEvent("devkit_blackmarkets:buyCart", function(data)
         return
     end
 
-    -- Build a lookup for O(1) validation
+    -- Build server-side price lookup
     local validItems = {}
     for _, shopItem in ipairs(market.Items) do
         validItems[shopItem.item] = shopItem.price
     end
 
-    -- Validate every cart item and calculate total using server-side prices
+    -- Validate items and calculate total using server-side prices
     local total    = 0
     local verified = {}
     for _, cartItem in ipairs(cartItems) do
@@ -85,16 +81,21 @@ RegisterNetEvent("devkit_blackmarkets:buyCart", function(data)
         if not serverPrice then
             TriggerClientEvent("devkit_blackmarketsCL:notify", src,
                 "One or more items are not available at this market.", "error")
-            Log("CHEAT", ("Invalid item in cart: %s"):format(tostring(cartItem.item)), src)
+            Log("CHEAT", ("Invalid item: %s"):format(tostring(cartItem.item)), src)
             return
         end
 
-        local qty = math.max(1, math.min(tonumber(cartItem.count) or 1, 150))
+        local qty = math.max(1, tonumber(cartItem.count) or 1)
         total = total + (serverPrice * qty)
-        table.insert(verified, { item = cartItem.item, count = qty, price = serverPrice, label = cartItem.label })
+        table.insert(verified, {
+            item  = cartItem.item,
+            count = qty,
+            price = serverPrice,
+            label = cartItem.label,
+        })
     end
 
-    -- Validate that the requested payment method is accepted
+    -- Validate payment method is accepted by this market
     local methodAllowed = false
     for _, currency in ipairs(market.Currencies) do
         if currency.name == payMethod then
@@ -108,7 +109,7 @@ RegisterNetEvent("devkit_blackmarkets:buyCart", function(data)
         return
     end
 
-    -- Check funds
+    -- Check player funds
     if not HasEnoughMoney(src, payMethod, total) then
         local currencyLabel = payMethod
         for _, currency in ipairs(market.Currencies) do
@@ -119,24 +120,40 @@ RegisterNetEvent("devkit_blackmarkets:buyCart", function(data)
         return
     end
 
-    -- Deduct funds and create order
     RemoveMoney(src, payMethod, total)
     Log("PURCHASE", ("$%d via '%s' at '%s'"):format(total, payMethod, marketName), src)
 
-    local readyDelay = market.ReadyTime or 0
+    -- -------------------------------------------------------
+    --  Direct sale: give items immediately, no pickup needed
+    -- -------------------------------------------------------
+    if market.SaleType == "direct" then
+        for _, cartItem in ipairs(verified) do
+            GiveItem(src, cartItem.item, cartItem.count)
+            Log("GIVE_ITEM", ("Gave %dx %s"):format(cartItem.count, cartItem.item), src)
+        end
+        TriggerClientEvent("devkit_blackmarketsCL:notify", src, Config.Notifications.bought, "success")
+        return
+    end
+
+    -- -------------------------------------------------------
+    --  Pickup sale: store order, spawn NPC at pickup point
+    -- -------------------------------------------------------
+    local pickup    = market.Pickup or {}
+    local readyTime = pickup.ReadyTime or 0
+
     activeOrders[src] = {
         items      = verified,
-        pickupData = market.Pickup,
-        readyAt    = GetGameTimer() + readyDelay,
-        readyDelay = readyDelay,
+        pickupData = pickup,
+        readyAt    = GetGameTimer() + readyTime,
+        readyDelay = readyTime,
     }
 
-    TriggerClientEvent("devkit_blackmarkets:orderCreated", src, readyDelay, market.Pickup)
+    TriggerClientEvent("devkit_blackmarkets:orderCreated", src, readyTime, pickup)
     TriggerClientEvent("devkit_blackmarketsCL:notify", src, Config.Notifications.order_placed, "success")
 end)
 
 -- ============================================================
---  Player picks up their order
+--  Player collects their pickup order
 -- ============================================================
 RegisterNetEvent("devkit_blackmarkets:pickupOrder", function()
     local src   = source
@@ -147,20 +164,17 @@ RegisterNetEvent("devkit_blackmarkets:pickupOrder", function()
         return
     end
 
-    -- Enforce server-side ready time
     if order.readyDelay > 0 and GetGameTimer() < order.readyAt then
         TriggerClientEvent("devkit_blackmarketsCL:notify", src, Config.Notifications.not_ready, "error")
         return
     end
 
-    -- Give all purchased items
     for _, cartItem in ipairs(order.items) do
         GiveItem(src, cartItem.item, cartItem.count)
         Log("GIVE_ITEM", ("Gave %dx %s"):format(cartItem.count, cartItem.item), src)
     end
 
     activeOrders[src] = nil
-
     TriggerClientEvent("devkit_blackmarkets:orderPickedUp", src)
     TriggerClientEvent("devkit_blackmarketsCL:notify", src, Config.Notifications.bought, "success")
 end)

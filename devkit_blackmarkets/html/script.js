@@ -107,7 +107,6 @@ $(function() {
                                 </h4>
                                 <div class="quantity">
                                     <input type="text"
-                                           maxlength="2"
                                            id="${cartItem.item}"
                                            class="textareas"
                                            placeholder=""
@@ -179,7 +178,7 @@ $(function() {
 
                 for (let i = 0; i < textareas.length; i++) {
                     const value = parseInt(textareas[i].value);
-                    if (value > 0 && value <= 150 && !isNaN(value)) {
+                    if (value > 0 && !isNaN(value)) {
                         const itemId    = textareas[i].id;
                         const itemPrice = parseInt($("#" + itemId).attr("price")) || 0;
                         const itemLabel = $(`.cartitem[item="${itemId}"] .cartlabel`).text() || "Unknown";
